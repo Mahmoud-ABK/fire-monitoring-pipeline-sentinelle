@@ -22,7 +22,7 @@ End-to-end data engineering pipeline for real-time wildfire monitoring, weather 
 
 ```mermaid
 flowchart LR
-    Sources["📡 SOURCES"]
+    Sources["SOURCES"]
     Sources -->|CSV| Batch["Batch Ingestion\n(daily)"]
     Sources -->|CSV| Stream["Stream Ingestion\n(5-10 min)"]
     
@@ -61,7 +61,6 @@ flowchart LR
 | NASA FIRMS | CSV over HTTP | API key in URL path | Batch (daily) + Streaming (5-10 min poll) | 375m (VIIRS SNPP) | V1 |
 | Open-Meteo | JSON REST API | None (public) | Batch (daily archive, zero lag) | ERA5 0.25 degree grid | V1 |
 | GeoNames cities1000 | TSV bulk download | None (public) | One-time load + monthly refresh | Point locations (168,005 rows) | V1 |
-| OpenAQ v3 | JSON REST API | Header `X-API-Key` | Batch + Streaming | Station-based | V3 (Planned) |
 
 FIRMS provides primary detection data via satellite thermal band readings. Open-Meteo provides historical weather reanalysis (ERA5, daily aggregates, archive lag zero). GeoNames provides population data for exposure scoring.
 
@@ -248,137 +247,56 @@ docker compose exec postgres psql -U pipeline -d wildfire -c \
 
 ---
 
-## Usage and Operation
+## Available Commands
 
-### Batch Pipeline (Airflow DAG)
+All commands are available via `pixi run` or `pixi run -e dev` (for dev environment).
 
-The v1_pipeline DAG runs daily at 02:00 UTC and executes:
-
-```
-1. geonames_load    (refresh reference data)
-2. firms_batch      (fetch 2-day FIRMS CSV)
-3. t1_clustering    (grid-based spatial clustering)
-4. openmeteo_batch  (enrich with weather)
-5. t2_weather       (aggregate to daily values)
-6. t3_population    (compute exposure within 50 km)
-```
-
-Trigger manually:
+### Docker Management
 
 ```bash
-docker compose exec airflow-webserver airflow dags trigger v1_pipeline
+pixi run up          # Start all services
+pixi run down        # Stop all services
+pixi run logs        # Stream logs from all services
 ```
 
-Monitor execution:
+### Testing
 
 ```bash
-# Watch logs in real-time
-pixi run logs | grep airflow-scheduler
+pixi run test        # Run all tests (unit + integration)
+pixi run test-unit   # Run unit tests only (no DB/Kafka required)
+pixi run test-cov    # Run tests with coverage report (HTML in htmlcov/)
+pixi run test-quality # Run data quality validation (requires Docker)
 ```
 
-### Streaming Pipeline (Real-time)
-
-Two independent processes poll and cluster continuously:
+### Code Quality
 
 ```bash
-# Producer (polls NASA FIRMS API every 5 minutes)
-docker logs wildfire-firms-producer -f
-
-# Consumer (processes Kafka messages, clusters incidents)
-docker logs wildfire-t6-consumer -f
+pixi run lint        # Lint with ruff
+pixi run format      # Format code with ruff
+pixi run check       # Lint and format check combined
+pixi run typecheck   # Type checking with mypy
 ```
 
-Both start automatically with docker compose.
-
-### Database Queries
-
-Connect to PostgreSQL:
+### Database
 
 ```bash
-pixi run db-shell
+pixi run db-shell    # Connect to PostgreSQL interactive shell
+pixi run db-clean    # Reset all tables (dev utility)
+pixi run db-sample   # Load sample test data (dev utility)
 ```
 
-Common queries:
-
-```sql
--- Recent fire incidents (last 24 hours)
-SELECT incident_id, region, detection_count, created_at, 
-       ST_AsText(ST_SetSRID(ST_MakePoint(centroid_lon, centroid_lat), 4326)) as location
-FROM fire_incidents
-WHERE created_at > NOW() - INTERVAL '24 hours'
-ORDER BY created_at DESC;
-
--- High-exposure incidents (>1000 people threatened)
-SELECT fi.incident_id, fi.region, fpe.total_population, fi.detection_count
-FROM fire_incidents fi
-JOIN fire_population_exposure fpe ON fi.incident_id = fpe.incident_id
-WHERE fpe.total_population > 1000
-ORDER BY fpe.total_population DESC;
-
--- Incident detection count distribution
-SELECT detection_count, COUNT(*) as num_incidents
-FROM fire_incidents
-WHERE created_at > NOW() - INTERVAL '7 days'
-GROUP BY detection_count
-ORDER BY detection_count;
-```
-
----
-
-## Code Quality and Testing
-
-### Running Tests
-
-Unit tests (no database required):
+### Airflow DAG
 
 ```bash
-pixi run test-unit
+pixi run dag-check   # Syntax check DAG file (no Airflow required)
+pixi run dag-list    # List all DAGs in Airflow (requires Docker)
+pixi run dag-test    # Test DAG execution (requires Docker)
 ```
 
-All tests including integration:
+### Dashboard
 
 ```bash
-pixi run -e dev test
-```
-
-Coverage report:
-
-```bash
-pixi run -e dev test-cov
-```
-
-### Test Suites
-
-- test_t1_clustering.py: Grid binning, filtering, centroid computation
-- test_t2_weather.py: Weather API mock, response parsing, aggregation
-- test_t3_population.py: Spatial radius queries, population summation
-- test_t6_dedup.py: Message deduplication, incremental updates
-- test_data_quality.py: Cross-table validation, referential integrity
-
-### Code Quality Checks
-
-Linting:
-
-```bash
-pixi run lint
-```
-
-Type checking:
-
-```bash
-pixi run typecheck
-```
-
-Format code:
-
-```bash
-pixi run format
-```
-
-Combined check:
-
-```bash
-pixi run check
+pixi run dashboard   # Run Streamlit app (requires Docker for DB)
 ```
 
 ---
@@ -467,32 +385,6 @@ from dashboard.app import render_map
 
 ---
 
-## Production Deployment Notes
-
-### Scaling Considerations
-
-- Increase Kafka partitions in docker-compose.yml to scale T6 consumer
-- Use managed PostgreSQL (AWS RDS) for redundancy
-- Replace MinIO with S3 by updating boto3 configuration
-- Run multiple Airflow scheduler replicas for task distribution
-
-### Monitoring
-
-Recommended tools:
-
-- Datadog: Infrastructure and pipeline metrics
-- Sentry: Error tracking and alerting
-- Prometheus: Airflow job metrics
-- CloudWatch: Log aggregation
-
-### Backup Strategy
-
-- Automated PostgreSQL snapshots (daily)
-- MinIO bucket versioning enabled
-- Airflow DAG definitions in git (immutable)
-
----
-
 ## Repository Structure
 
 ```
@@ -546,19 +438,6 @@ fire_monitoring/
 ```
 
 
-
----
-
-## Versioned Roadmap
-
-| Version | Features | Status | Target Date |
-|---------|----------|--------|------------|
-| V1 (MVP) | Batch + streaming ingestion, T1/T2/T3/T6 clustering, 3-page dashboard | COMPLETE | April 2026 |
-| V2 | ML fire risk prediction model, NLP chatbot for incident queries | Planned | Q3 2026 |
-| V3 | OpenAQ air quality pipeline, dual streaming sources (FIRMS + OpenAQ) | Planned | Q4 2026 |
-| V4 | EONET/GDACS enrichment, fire spread simulation, pipeline health/SLA dashboard | Planned | Q1 2027 |
-
-**Status:** V1 satisfies all mandatory requirements from the project rubric. All tests passing. Ready for deployment.
 
 ---
 
