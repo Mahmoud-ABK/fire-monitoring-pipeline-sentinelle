@@ -1,0 +1,44 @@
+# Unpublished (Claude code, drafts, LaTeX)
+unpublished/
+
+# Pixi
+.pixi/*
+!.pixi/config.toml
+
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker volumes (if mounted locally)
+postgres-data/
+minio-data/
+airflow-logs/
+
+# Logs
+*.log
+logs/

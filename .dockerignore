@@ -1,0 +1,43 @@
+# Claude Code and unpublished
+unpublished/
+
+# Environment (injected at runtime via docker-compose)
+.env
+
+# Pixi local environment (rebuilt inside container)
+.pixi/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# Docker (no recursive Docker builds)
+docker-compose.yml
+Dockerfile
+docker/airflow/Dockerfile
+
+# Docs & meta
+README.md
+*.md
+
+# Tests (not needed in production image)
+tests/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,152 @@
+[workspace]
+name = "wildfire-pipeline"
+version = "0.1.0"
+description = "End-to-end wildfire monitoring data pipeline"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+# win-64 excluded: confluent-kafka's librdkafka is significantly harder
+# to build on Windows. Use WSL2 on Windows.
+
+# ──────────────────────────────────────────────────────────────────────
+# Conda dependencies
+# C-level system libraries that pip cannot install reliably.
+# ──────────────────────────────────────────────────────────────────────
+
+[dependencies]
+python     = ">=3.11,<3.12"
+librdkafka = ">=2.3,<3"
+# Required by confluent-kafka (PyPI). conda-forge builds the C library
+# so pip's confluent-kafka wheel finds it at link time without build tools.
+
+# ──────────────────────────────────────────────────────────────────────
+# PyPI dependencies (included in all environments)
+# ──────────────────────────────────────────────────────────────────────
+
+[pypi-dependencies]
+
+# HTTP clients
+requests = ">=2.31,<3"
+httpx    = ">=0.27,<1"
+
+# Data parsing
+pandas = ">=2.2,<3"
+numpy  = ">=1.26,<3"
+
+# PostgreSQL
+psycopg2-binary = ">=2.9,<3"
+sqlalchemy      = ">=2.0,<3"
+
+# Object storage (MinIO S3-compatible API)
+boto3 = ">=1.34,<2"
+
+# Kafka producer/consumer (links against librdkafka from conda above)
+confluent-kafka = ">=2.3,<3"
+
+# Datetime
+pendulum = ">=3.0,<4"
+# pendulum 3.x: same public API as 2.x for the calls used in this
+# pipeline (pendulum.now, pendulum.parse, pendulum.datetime).
+# Not pinned to 2.x because Airflow does NOT run locally --
+# see note below on DAG validation.
+
+# Config
+python-dotenv = ">=1.0,<2"
+
+# Structured logging
+structlog = ">=24.0,<26"
+
+# Dashboard
+streamlit = ">=1.44,<2"
+pydeck    = ">=0.9,<1"
+plotly    = ">=5.20,<6"
+
+# ──────────────────────────────────────────────────────────────────────
+# Feature: dev
+# Testing and code-quality tools.
+# Install: pixi install -e dev
+# Activate: pixi shell -e dev
+# ──────────────────────────────────────────────────────────────────────
+
+[feature.dev.pypi-dependencies]
+pytest       = ">=8.0,<9"
+pytest-cov   = ">=6.0,<8"
+pytest-mock  = ">=3.12,<4"
+ruff         = ">=0.15,<1"
+mypy         = ">=1.9,<2"
+types-requests = ">=2.31"
+types-boto3    = ">=1.34"
+pandas-stubs   = ">=2.2"
+
+# ──────────────────────────────────────────────────────────────────────
+# Environments
+# ──────────────────────────────────────────────────────────────────────
+
+[environments]
+default = { features = [],      solve-group = "main" }
+dev     = { features = ["dev"], solve-group = "main" }
+# Shared solve-group: pixi resolves once for both, guaranteeing that
+# the packages used in tests are identical to those used in production.
+
+# Note: there is no local 'airflow' environment.
+#
+# Why: Airflow 2.x requires sqlalchemy<2.0. This pipeline requires
+# sqlalchemy>=2.0. The two constraints are unsatisfiable in any shared
+# PyPI resolution regardless of solve-group isolation. Pixi's separate
+# solve-groups isolate conda packages but top-level [pypi-dependencies]
+# are included in every environment's PyPI resolution.
+#
+# Airflow 3.x removes the sqlalchemy<2.0 constraint but introduces
+# breaking DAG API changes that are out of scope for V1.
+#
+# Airflow runs exclusively in Docker. DAG validation is done via:
+#   docker exec wildfire-airflow-scheduler airflow dags list
+#   docker exec wildfire-airflow-scheduler airflow dags test v1_wildfire_pipeline 2024-07-15
+#
+# To syntax-check the DAG file locally without Airflow installed:
+#   pixi run dag-check
+
+# ──────────────────────────────────────────────────────────────────────
+# Tasks
+# ──────────────────────────────────────────────────────────────────────
+
+[tasks]
+
+# Testing
+test = { cmd = "pytest tests/ -v", env = { PYTHONPATH = "." } }
+
+test-unit = { cmd = "pytest tests/ -v -m 'not integration'", env = { PYTHONPATH = "." } }
+# Runs without a live DB or Kafka. Safe to run offline.
+
+test-quality = { cmd = "pytest tests/test_data_quality.py -v", env = { PYTHONPATH = "." } }
+# The 5 cross-table validation queries from step 6. Requires a live DB.
+# Start Docker Compose first: pixi run up
+
+test-cov = { cmd = "pytest tests/ --cov=ingestion --cov=transformations --cov-report=term-missing --cov-report=html", env = { PYTHONPATH = "." } }
+
+# Code quality
+lint      = "ruff check ."
+format    = "ruff format ."
+check     = "ruff check . && ruff format --check ."
+typecheck = { cmd = "mypy ingestion/ transformations/ dags/", env = { PYTHONPATH = "." } }
+
+# DAG syntax check (no Airflow required)
+dag-check = { cmd = "python -c \"import ast, sys; ast.parse(open('dags/v1_pipeline.py').read()); print('DAG syntax OK')\"" }
+# Catches syntax errors and obvious structural problems.
+# Does NOT catch wrong task dependencies or missing Airflow providers.
+# Full validation requires the Docker Airflow container.
+
+# Dashboard (requires Docker Compose running for the DB)
+dashboard = { cmd = "streamlit run dashboard/app.py", env = { PYTHONPATH = "." } }
+
+# Docker shortcuts
+up   = "docker compose up -d"
+down = "docker compose down"
+logs = "docker compose logs -f"
+
+db-shell = "docker exec -it wildfire-postgres psql -U wildfire -d wildfire"
+dag-list = "docker exec wildfire-airflow-scheduler airflow dags list"
+dag-test = "docker exec wildfire-airflow-scheduler airflow dags test v1_wildfire_pipeline 2024-07-15"
+
+# Dev utilities (require Docker Compose running)
+db-clean  = { cmd = "python dev/clean_db.py",  env = { PYTHONPATH = "." } }
+db-sample = { cmd = "python dev/sample_db.py", env = { PYTHONPATH = "." } }

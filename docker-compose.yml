@@ -1,0 +1,403 @@
+name: wildfire-pipeline
+
+# ──────────────────────────────────────────────────────────────────────
+# YAML anchors
+# ──────────────────────────────────────────────────────────────────────
+
+# Shared Airflow configuration reused by airflow-init, airflow-webserver,
+# and airflow-scheduler. Any change here applies to all three.
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: docker/airflow/Dockerfile
+  environment: &airflow-env
+    # Executor: LocalExecutor runs tasks as subprocesses on the scheduler
+    # node. Requires PostgreSQL as the metadata DB (SequentialExecutor
+    # uses SQLite and cannot parallelise T2 and T3).
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: UTC
+    PYTHONPATH: /opt/airflow
+    # Pipeline credentials passed through to DAG tasks at runtime.
+    # Task functions read these via os.getenv() or python-dotenv.
+    FIRMS_MAP_KEY: ${FIRMS_MAP_KEY}
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: ${POSTGRES_DB}
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+    MINIO_BUCKET_RAW: ${MINIO_BUCKET_RAW}
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    KAFKA_TOPIC_FIRMS_RAW: ${KAFKA_TOPIC_FIRMS_RAW}
+    KAFKA_TOPIC_FIRE_INCIDENTS_UPDATED: ${KAFKA_TOPIC_FIRE_INCIDENTS_UPDATED}
+    EXPOSURE_RADIUS_KM: ${EXPOSURE_RADIUS_KM:-50}
+    FIRMS_DAY_RANGE: ${FIRMS_DAY_RANGE:-2}
+  volumes:
+    - ./dags:/opt/airflow/dags:z
+    # ingestion/ and transformations/ are baked into the image (COPY in
+    # docker/airflow/Dockerfile). Mount them as volumes only in dev mode
+    # so code changes are reflected without rebuilding. Comment these
+    # two lines out for production-like builds.
+    - ./ingestion:/opt/airflow/ingestion:z
+    - ./transformations:/opt/airflow/transformations:z
+    - ./utils:/opt/airflow/utils:z
+    - ./logs/airflow:/opt/airflow/logs:z
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - wildfire-net
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Services
+# ──────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: wildfire-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro,Z
+      # init.sql runs once on first start. It creates the airflow database,
+      # installs the cube + earthdistance extensions, and creates all
+      # raw and derived pipeline tables.
+    ports:
+      - "5432:5432"
+      # Exposed so pixi tasks (db-shell, test-quality) can connect directly
+      # from the host without going through another container.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - wildfire-net
+
+
+  # ── MinIO ──────────────────────────────────────────────────────────
+
+  minio:
+    image: minio/minio:RELEASE.2024-04-06T05-26-02Z
+    container_name: wildfire-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    volumes:
+      - minio-data:/data
+    ports:
+      - "9000:9000"   # S3 API -- used by boto3 in ingestion code
+      - "9001:9001"   # MinIO web console
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - wildfire-net
+
+  minio-create-bucket:
+    image: minio/mc:latest
+    container_name: wildfire-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        mc alias set local http://minio:9000 ${MINIO_ACCESS_KEY} ${MINIO_SECRET_KEY};
+        mc mb --ignore-existing local/${MINIO_BUCKET_RAW};
+        echo 'bucket ${MINIO_BUCKET_RAW} ready';
+      "
+    # One-shot init container. Exits after creating the bucket.
+    # restart: no (default) -- does not restart after exit.
+    networks:
+      - wildfire-net
+
+
+  # ── Kafka + Zookeeper ──────────────────────────────────────────────
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: wildfire-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_LOG4J_ROOT_LOGLEVEL: WARN
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    networks:
+      - wildfire-net
+    # Zookeeper does not expose a port to the host. Only Kafka needs it,
+    # and Kafka is on the same Docker network.
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: wildfire-kafka
+    restart: unless-stopped
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_LOG4J_LOGGERS: >-
+        kafka.controller=INFO,
+        kafka.producer.async.DefaultEventHandler=INFO,
+        state.change.logger=INFO
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "9093:9093"
+    healthcheck:
+      test:
+        - "CMD"
+        - "kafka-broker-api-versions"
+        - "--bootstrap-server"
+        - "localhost:9093"
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - wildfire-net
+  kafka-create-topics:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: wildfire-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic firms-raw --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic fire-incidents-updated --partitions 1 --replication-factor 1
+        echo 'topics created'
+        kafka-topics --bootstrap-server kafka:9092 --list
+    # firms-raw: 3 partitions because the streaming producer publishes
+    # from 7 regions. 3 partitions allow multiple T6 consumer instances
+    # in future without changing topic config.
+    # fire-incidents-updated: 1 partition is sufficient -- the dashboard
+    # reads from this sequentially for live update detection.
+    networks:
+      - wildfire-net
+
+
+  # ── Airflow ────────────────────────────────────────────────────────
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: wildfire-airflow-init
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate && airflow users create \
+          --username admin \
+          --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" \
+          --firstname Wildfire \
+          --lastname Pipeline \
+          --role Admin \
+          --email admin@wildfire-pipeline.local
+    restart: on-failure
+    # on-failure: retry if db migrate fails because postgres is still
+    # starting. Succeeds and exits once migration is complete.
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: wildfire-airflow-webserver
+    command: airflow webserver
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - wildfire-net
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: wildfire-airflow-scheduler
+    command: airflow scheduler
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $(hostname)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - wildfire-net
+
+
+  # ── Streaming services ─────────────────────────────────────────────
+
+  firms-stream-producer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wildfire-firms-producer
+    command: pixi run python -m ingestion.firms_stream
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      FIRMS_MAP_KEY: ${FIRMS_MAP_KEY}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_FIRMS_RAW: ${KAFKA_TOPIC_FIRMS_RAW}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      FIRMS_POLL_INTERVAL_SECONDS: ${FIRMS_POLL_INTERVAL_SECONDS:-300}
+    networks:
+      - wildfire-net
+
+  t6-stream-consumer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wildfire-t6-consumer
+    command: pixi run python -m transformations.t6_stream
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_FIRMS_RAW: ${KAFKA_TOPIC_FIRMS_RAW}
+      KAFKA_TOPIC_FIRE_INCIDENTS_UPDATED: ${KAFKA_TOPIC_FIRE_INCIDENTS_UPDATED}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    networks:
+      - wildfire-net
+
+
+  # ── Streamlit dashboard ────────────────────────────────────────────
+
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wildfire-dashboard
+    command: >
+      pixi run streamlit run dashboard/app.py
+        --server.port 8501
+        --server.address 0.0.0.0
+        --server.headless true
+        --browser.gatherUsageStats false
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "8501:8501"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - wildfire-net
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Volumes
+# ──────────────────────────────────────────────────────────────────────
+
+volumes:
+  postgres-data:
+    # PostgreSQL data directory. Survives container restarts and rebuilds.
+    # Delete with: docker volume rm wildfire-pipeline_postgres-data
+
+  minio-data:
+    # MinIO object storage. Contains raw FIRMS CSV files.
+
+  zookeeper-data:
+  zookeeper-log:
+    # Zookeeper state. Must persist across restarts to maintain Kafka
+    # broker registration.
+
+  kafka-data:
+    # Kafka log segments. Persisting this avoids message loss on restart.
+
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Networks
+# ──────────────────────────────────────────────────────────────────────
+
+networks:
+  wildfire-net:
+    name: wildfire-net
+    driver: bridge
+    # All services communicate by container name (e.g. postgres, kafka).
+    # The host can reach exposed ports (5432, 9000, 9092, 8080, 8501).

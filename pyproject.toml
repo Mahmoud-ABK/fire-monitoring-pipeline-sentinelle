@@ -1,0 +1,97 @@
+[tool.pytest.ini_options]
+# Test discovery
+testpaths    = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+# Output
+addopts = "-ra -q"
+# -ra: show extra summary for all except passed
+# -q:  quiet output, one dot per test
+
+# Markers
+# Use @pytest.mark.integration to tag tests that require a live DB or Kafka.
+# Run without integration tests: pytest -m "not integration"
+markers = [
+    "integration: requires live PostgreSQL and/or Kafka (deselect with -m 'not integration')",
+    "slow: takes more than 5 seconds",
+]
+
+# ──────────────────────────────────────────────────────────────────────
+
+[tool.ruff]
+target-version = "py311"
+line-length    = 100
+# 100 chars: wider than PEP 8's 79 but prevents excessive line-breaking
+# in SQL strings and long log messages.
+
+exclude = [
+    ".git",
+    ".pixi",
+    "__pycache__",
+    "*.egg-info",
+    "recon/",     # reconnaissance scripts are throwaway, not linted
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes (undefined names, unused imports)
+    "I",   # isort (import ordering)
+    "UP",  # pyupgrade (modernise Python syntax)
+    "B",   # flake8-bugbear (likely bugs and design issues)
+    "C4",  # flake8-comprehensions (simplify list/dict/set comprehensions)
+    "SIM", # flake8-simplify (simplifiable code)
+    "TID", # flake8-tidy-imports (ban relative imports)
+]
+
+ignore = [
+    "E501",   # line too long -- handled by formatter, not linter
+    "B008",   # do not perform function calls in default arguments
+              # (Airflow uses this pattern: default_args={..., "retry_delay": timedelta(...)})
+    "SIM118", # use X in Y.keys() -- sometimes keys() is more explicit
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ingestion", "transformations", "dashboard"]
+# Tells isort that these are local packages, not third-party.
+# Ensures local imports are grouped separately from pandas, requests, etc.
+
+[tool.ruff.format]
+quote-style            = "double"
+indent-style           = "space"
+skip-magic-trailing-comma = false
+
+# ──────────────────────────────────────────────────────────────────────
+
+[tool.mypy]
+python_version    = "3.11"
+strict            = false
+# strict=true is aspirational. Start with false and tighten over time.
+# The transformation functions return plain dicts; full strict typing
+# would require TypedDict definitions which add noise at this stage.
+
+warn_return_any       = true
+warn_unused_configs   = true
+warn_unused_ignores   = true
+no_implicit_optional  = true
+# no_implicit_optional: def f(x: str = None) is an error.
+# Must write def f(x: Optional[str] = None) or def f(x: str | None = None).
+
+ignore_missing_imports = true
+# Some packages (confluent-kafka, pydeck) do not ship type stubs.
+# ignore_missing_imports prevents mypy from failing on them entirely.
+
+[[tool.mypy.overrides]]
+module = [
+    "confluent_kafka.*",
+    "pydeck.*",
+    "airflow.*",
+    "boto3.*",
+    "botocore.*",
+]
+ignore_missing_imports = true
+# These packages either have no stubs or have stubs in a separate
+# package that is not installed in all environments.
